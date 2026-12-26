@@ -470,6 +470,61 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
     }
   }
 
+  test("SPARK-XXXXX: StateStore.stop does not deadlock with an in-flight maintenance") {
+    SignalingStateStoreProvider.reset()
+
+    val sqlConf = getDefaultSQLConf(
+      SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
+      SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get
+    )
+    // Maintenance interval large enough that we control timing manually
+    sqlConf.setConf(SQLConf.STREAMING_MAINTENANCE_INTERVAL, 300000L)
+    sqlConf.setConf(SQLConf.STATE_STORE_MAINTENANCE_SHUTDOWN_TIMEOUT, 60L)
+    sqlConf.setConf(
+      SQLConf.STATE_STORE_PROVIDER_CLASS,
+      classOf[SignalingStateStoreProvider].getName
+    )
+
+    val conf = new SparkConf().setMaster("local").setAppName("test")
+
+    withSpark(SparkContext.getOrCreate(conf)) { sc =>
+      withCoordinatorRef(sc) { _ =>
+        val providerId = StateStoreProviderId(StateStoreId(newDir(), 0, 0), UUID.randomUUID)
+        StateStore.get(
+          providerId,
+          keySchema, valueSchema, NoPrefixKeyStateEncoderSpec(keySchema),
+          0, None, None, useColumnFamilies = false,
+          new StateStoreConf(sqlConf), new Configuration()
+        )
+
+        val maintenanceMethod = PrivateMethod[Unit](Symbol("doMaintenance"))
+        StateStore invokePrivate maintenanceMethod()
+        eventually(timeout(5.seconds)) {
+          assert(SignalingStateStoreProvider.maintenanceStarted)
+        }
+
+        val stopThread = new Thread(() => StateStore.stop(), "state-store-stop")
+        stopThread.setDaemon(true)
+        stopThread.start()
+        try {
+          // Resume the maintenance only after stop() waits for it. The maintenance thread then
+          // needs the loadedProviders lock to verify that the provider is active.
+          eventually(timeout(5.seconds)) {
+            assert(stopThread.getState === Thread.State.TIMED_WAITING)
+          }
+        } finally {
+          SignalingStateStoreProvider.continueSignal.countDown()
+        }
+
+        // A deadlocked stop() does not return before the maintenance shutdown timeout.
+        stopThread.join(30.seconds.toMillis)
+        assert(!stopThread.isAlive, "StateStore.stop() is blocked by the maintenance thread")
+        assert(!StateStore.isLoaded(providerId))
+        assert(!StateStore.isMaintenanceRunning)
+      }
+    }
+  }
+
   test("SPARK-51596: unloading only occurs on maintenance thread but occurs promptly") {
     // Reset closeThreadNames
     FakeStateStoreProviderTracksCloseThread.closeThreadNames = Nil

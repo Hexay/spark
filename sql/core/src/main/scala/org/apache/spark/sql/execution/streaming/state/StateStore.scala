@@ -1093,6 +1093,12 @@ object StateStore extends Logging {
       executor.shutdown()
     }
 
+    /** Stops the scheduler and waits for any in-flight cycle to finish. */
+    def stopAndAwait(): Unit = {
+      stop()
+      executor.awaitTermination(10, TimeUnit.SECONDS)
+    }
+
     def isRunning: Boolean = !future.isDone
   }
 
@@ -1353,6 +1359,11 @@ object StateStore extends Logging {
    * it can work-around a deadlock condition where a maintenance task is waiting for the lock
    * */
   private[streaming] def stopMaintenanceTaskWithoutLock(): Unit = {
+    // Stop the scheduler first so no new work is submitted to the pool.
+    if (maintenanceTask != null) {
+      maintenanceTask.stopAndAwait()
+      maintenanceTask = null
+    }
     if (maintenanceThreadPool != null) {
       maintenanceThreadPoolLock.synchronized {
         maintenancePartitions.clear()
@@ -1360,18 +1371,19 @@ object StateStore extends Logging {
       maintenanceThreadPool.stop()
       maintenanceThreadPool = null
     }
-    if (maintenanceTask != null) {
-      maintenanceTask.stop()
-      maintenanceTask = null
-    }
   }
 
   /** Unload and stop all state store providers */
-  def stop(): Unit = loadedProviders.synchronized {
-    loadedProviders.keySet.foreach { key => removeFromLoadedProvidersAndClose(key) }
-    loadedProviders.clear()
-    _coordRef = null
-    stopMaintenanceTask()
+  def stop(): Unit = {
+    // Stop scheduler and pool outside loadedProviders lock. Pool threads acquire
+    // loadedProviders.synchronized to verify and unload a provider, so holding
+    // loadedProviders while awaiting termination would deadlock.
+    stopMaintenanceTaskWithoutLock()
+    loadedProviders.synchronized {
+      loadedProviders.keySet.foreach { key => removeFromLoadedProvidersAndClose(key) }
+      loadedProviders.clear()
+      _coordRef = null
+    }
     logInfo("StateStore stopped")
   }
 
